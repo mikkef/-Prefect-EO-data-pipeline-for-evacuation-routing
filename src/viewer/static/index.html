@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EO pipeline viewer</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+  :root { --ink:#1d2733; --muted:#5d6b7a; --line:#d5dbe2; --bg:#f7f8fa; }
+  * { box-sizing: border-box; }
+  html, body { height:100%; margin:0; font:14px/1.45 system-ui, sans-serif; color:var(--ink); }
+  body { display:grid; grid-template-columns: 280px 1fr; }
+  aside { padding:16px; background:var(--bg); border-right:1px solid var(--line); overflow:auto; }
+  h1 { font-size:16px; margin:0 0 4px; }
+  p.sub { margin:0 0 16px; color:var(--muted); }
+  h2 { font-size:13px; margin:18px 0 6px; }
+  label { display:flex; gap:8px; align-items:center; padding:3px 0; cursor:pointer; }
+  details.aoi-group { margin:8px 0; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  details.aoi-group > summary { padding:7px 8px; font-weight:600; cursor:pointer; }
+  .aoi-layers { padding:0 10px 8px; }
+  .key { display:flex; align-items:center; gap:8px; padding:2px 0; color:var(--muted); }
+  .sw { width:22px; height:0; border-top:4px solid; }
+  .dot { width:12px; height:12px; border-radius:50%; background:#1d2733; border:2px solid #fff; box-shadow:0 0 0 1px #1d2733; }
+  .key span:last-child:empty { display:none; }
+  #status { margin-top:16px; color:var(--muted); font-size:12px; }
+  #map { height:100%; }
+  @media (max-width:700px){ body{grid-template-columns:1fr; grid-template-rows:auto 1fr;} aside{max-height:40vh;} }
+</style>
+</head>
+<body>
+<aside>
+  <h1>EO pipeline viewer</h1>
+  <p class="sub">Road surface inference, evacuation routes and processed tiles.</p>
+  <h2>Layers</h2>
+  <div id="toggles"></div>
+  <h2>Road surface (model inference)</h2>
+  <div class="key"><span class="sw" style="border-color:#2a6fdb"></span>Paved <span id="n_paved"></span></div>
+  <div class="key"><span class="sw" style="border-color:#d9822b"></span>Unpaved <span id="n_unpaved"></span></div>
+  <div class="key"><span class="sw" style="border-color:#8a929c;border-top-style:dashed"></span>Uncertain <span id="n_uncertain"></span></div>
+  <h2>Evacuation</h2>
+  <div class="key"><span class="sw" style="border-color:#d1303a"></span>Route (paved roads only)</div>
+  <div class="key"><span class="dot"></span>Start point</div>
+  <h2>Minimum confidence</h2>
+  <input type="range" id="conf" min="0.5" max="1" step="0.05" value="0.5" style="width:100%">
+  <div class="key"><span id="conf_val">0.50</span>&nbsp;and above</div>
+  <div id="status">Loading…</div>
+</aside>
+<div id="map"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+const map = L.map('map').setView([39.72, 21.63], 14);
+
+const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '&copy; OpenStreetMap contributors', maxZoom: 19
+});
+const esri = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+  attribution: 'Tiles &copy; Esri', maxZoom: 19
+});
+
+osm.addTo(map); // default basemap
+L.control.layers({ 'Streets': osm, 'Satellite': esri }).addTo(map);
+
+map.createPane('routes'); map.getPane('routes').style.zIndex = 450;
+map.createPane('points'); map.getPane('points').style.zIndex = 460;
+
+const status = document.getElementById('status');
+const toggles = document.getElementById('toggles');
+const COLORS = { paved:'#2a6fdb', unpaved:'#d9822b', uncertain:'#8a929c' };
+const aoiGroups = new Map();
+
+// Hide empty values and long internals in popups
+function popup(f, layer, hide = []) {
+  const rows = Object.entries(f.properties || {})
+    .filter(([k, v]) => v !== null && v !== '' && !hide.includes(k))
+    .map(([k, v]) => `<tr><td style="color:#5d6b7a;padding-right:8px">${k}</td><td>${v}</td></tr>`).join('');
+  layer.bindPopup(`<table>${rows}</table>`);
+}
+
+function aoiLabel(itemId, productName = '') {
+  if (itemId === 'stac-footprints') return 'STAC footprints';
+  // Use the shared coordinate/CRS part of STAC IDs or output filenames.
+  const source = itemId || productName;
+  const coords = source.match(/(-?\d+(?:\.\d+)?_-?\d+(?:\.\d+)?_EPSG\d+)/i);
+  if (coords) return `AOI ${coords[1]}`;
+  if (itemId) return `AOI ${itemId}`;
+  return 'AOI';
+}
+function groupFor(itemId, productName = '') {
+  const title = aoiLabel(itemId, productName);
+  if (!aoiGroups.has(title)) {
+    const details = document.createElement('details');
+    details.className = 'aoi-group';
+    details.open = true;
+    const summary = document.createElement('summary');
+    summary.textContent = title;
+    const content = document.createElement('div');
+    content.className = 'aoi-layers';
+    details.append(summary, content);
+    toggles.appendChild(details);
+    aoiGroups.set(title, content);
+  }
+  return aoiGroups.get(title);
+}
+function addToggle(label, layer, on, itemId = null, productName = '') {
+  const el = document.createElement('label');
+  el.innerHTML = `<input type="checkbox" ${on ? 'checked' : ''}> ${label}`;
+  el.querySelector('input').addEventListener('change', e =>
+    e.target.checked ? layer.addTo(map) : map.removeLayer(layer));
+  groupFor(itemId, productName).appendChild(el);
+  if (on) layer.addTo(map);
+}
+
+// ---- Road inference layer (per_road_inference_*): colour by inference, filter by confidence
+let roadLayer = null, roadData = null;
+const minConf = document.getElementById('conf');
+
+function roadStyle(f) {
+  const c = f.properties.surface_class;
+  return { color: COLORS[c] || COLORS.uncertain, weight: c === 'uncertain' ? 2 : 3,
+           opacity: .9, dashArray: c === 'uncertain' ? '4 4' : null };
+}
+function drawRoads() {
+  const t = parseFloat(minConf.value);
+  document.getElementById('conf_val').textContent = t.toFixed(2);
+  const shown = { ...roadData, features: roadData.features.filter(f => (f.properties.confidence ?? 1) >= t) };
+  const counts = { paved:0, unpaved:0, uncertain:0 };
+  shown.features.forEach(f => counts[f.properties.surface_class] = (counts[f.properties.surface_class] || 0) + 1);
+  for (const k in counts) document.getElementById('n_' + k).textContent = `(${counts[k]})`;
+  const was = roadLayer && map.hasLayer(roadLayer);
+  if (roadLayer) map.removeLayer(roadLayer);
+  roadLayer = L.geoJSON(shown, { style: roadStyle,
+    onEachFeature: (f, l) => popup(f, l) });
+  if (was !== false) roadLayer.addTo(map);
+}
+minConf.addEventListener('input', () => roadData && drawRoads());
+
+async function load() {
+  const bounds = L.latLngBounds([]);
+  const msgs = [];
+  let syncNote = '';
+  try { const r = await fetch('/api/refresh', { method: 'POST' }); if (!r.ok) syncNote = ' · S3 sync failed, showing cached data'; } catch (e) {}
+
+  // STAC footprints
+  const items = await (await fetch('/api/items')).json();
+  if (items.features.length) {
+    const lyr = L.geoJSON(items, { style: { color:'#1d2733', weight:1.5, dashArray:'6 4', fillOpacity:0 },
+                                   onEachFeature: popup });
+    addToggle('STAC tiles', lyr, true, 'stac-footprints');
+    bounds.extend(lyr.getBounds());
+    msgs.push(`${items.features.length} STAC item(s)`);
+  }
+
+  // Products come from the STAC assets (plus any gold-zone file not yet catalogued)
+  const products = await (await fetch('/api/products')).json();
+  const order = { raster: 0, vector: 1 };
+  products.sort((a, b) => order[a.kind] - order[b.kind]);
+
+  for (const p of products) {
+    const tag = (p.verified === true ? ' ✓' : p.verified === false ? ' ✗ checksum mismatch' : '');
+
+    if (p.kind === 'raster') {
+      const info = await (await fetch(p.url + '/info')).json();
+      const lyr = L.imageOverlay(p.url + '/png', info.bounds, { opacity: .85 });
+      addToggle('Pixel class (raster)' + tag, lyr, false, p.item, p.name);   // hidden by default, sits under the roads
+      bounds.extend(info.bounds);
+      continue;
+    }
+
+    const data = await (await fetch(p.url)).json();
+    const name = p.name;
+    if (name.startsWith('per_road_inference')) {
+      roadData = data; drawRoads();
+      const el = document.createElement('label');
+      el.innerHTML = `<input type="checkbox" checked> Road inference${tag}`;
+      el.querySelector('input').addEventListener('change', e =>
+        e.target.checked ? roadLayer.addTo(map) : map.removeLayer(roadLayer));
+      groupFor(p.item, p.name).appendChild(el);
+      if (data.features.length) bounds.extend(roadLayer.getBounds());
+      msgs.push(`${data.features.length} road segments`);
+    } else if (name.includes('route') && name.includes('line')) {
+      const lyr = L.geoJSON(data, { pane:'routes', style:{ color:'#d1303a', weight:5, opacity:.9 },
+        onEachFeature: (f, l) => popup(f, l) });
+      addToggle('Evacuation routes' + tag, lyr, true, p.item, p.name);
+      if (data.features.length) bounds.extend(lyr.getBounds());
+      msgs.push(`${data.features.length} route segments`);
+    } else if (name.includes('route') && name.includes('point')) {
+      const lyr = L.geoJSON(data, { pane:'points',
+        pointToLayer: (f, ll) => L.circleMarker(ll, { pane:'points', radius:7, color:'#fff', weight:2, fillColor:'#1d2733', fillOpacity:1 }),
+        onEachFeature: (f, l) => { popup(f, l); l.bindTooltip(f.properties.Direction || '', { permanent:true, direction:'right', offset:[8,0] }); } });
+      addToggle('Start points' + tag, lyr, true, p.item, p.name);
+      if (data.features.length) bounds.extend(lyr.getBounds());
+      msgs.push(`${data.features.length} start points`);
+    } else {
+      addToggle(p.title + tag, L.geoJSON(data, { onEachFeature: (f, l) => popup(f, l) }), true, p.item, p.name);
+    }
+  }
+
+  if (bounds.isValid()) map.fitBounds(bounds, { padding:[30, 30] });
+  status.textContent = (msgs.length ? msgs.join(' · ') : 'No outputs found. Check the bucket / PROJECT_ROOT.') + syncNote;
+}
+load().catch(e => status.textContent = 'Failed to load data: ' + e.message);
+</script>
+</body>
+</html>

@@ -1,4 +1,3 @@
-
 services:
   prefect-server:
     image: prefecthq/prefect:3-latest
@@ -84,5 +83,31 @@ services:
       # Default: ./app-data next to this file
       - ${APP_DATA_DIR:-./app-data}:/data
 
+  # Map viewer: reads the STAC catalogue and gold-zone products from the bucket.
+  # Same image as the pipeline (needs fastapi, uvicorn, pillow, rasterio, numpy, geopandas, boto3 in environment.yml).
+  viewer:
+    build:
+      context: ..
+      dockerfile: local_environment/Dockerfile
+    command: uvicorn --app-dir src/viewer viewer:app --host 0.0.0.0 --port 8000
+    depends_on:
+      rustfs:
+        condition: service_started
+      create-bucket:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    environment:
+      S3_ENDPOINT_URL: http://rustfs:9000
+      S3_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
+      S3_SECRET_KEY: ${RUSTFS_SECRET_KEY}
+      S3_BUCKET: ${S3_BUCKET:-portofolio}
+      S3_REGION: us-east-1
+      PROJECT_ROOT: /cache          # local mirror of the bucket (raw_zone is skipped)
+    volumes:
+      - viewer-cache:/cache
+    ports:
+      - "8000:8000"
+
 volumes:
   prefect-data:
+  viewer-cache:
